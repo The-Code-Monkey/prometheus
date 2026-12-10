@@ -4,7 +4,8 @@ $ErrorActionPreference = "Stop"
 $RepoOwner = if ($env:PROMETHEUS_REPO_OWNER) { $env:PROMETHEUS_REPO_OWNER } else { "The-Code-Monkey" }
 $RepoName = if ($env:PROMETHEUS_REPO_NAME) { $env:PROMETHEUS_REPO_NAME } else { "prometheus" }
 $RepoBranch = if ($env:PROMETHEUS_REPO_BRANCH) { $env:PROMETHEUS_REPO_BRANCH } else { "main" }
-$RepoRaw = "https://raw.githubusercontent.com/$RepoOwner/$RepoName/$RepoBranch/prometheus"
+$CacheBuster = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+$RepoRaw = "https://raw.githubusercontent.com/$RepoOwner/$RepoName/$RepoBranch/prometheus?$CacheBuster"
 
 $InstallDir = if ($env:PROMETHEUS_INSTALL_DIR) { $env:PROMETHEUS_INSTALL_DIR } else { "$env:LOCALAPPDATA\Programs\prometheus" }
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
