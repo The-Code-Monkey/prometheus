@@ -11,7 +11,6 @@ TTL_SECONDS="${PROMETHEUS_TTL:-3600}"
 MIN_AGE_SECONDS="${PROMETHEUS_MIN_AGE:-43200}" # 12 hours (43200s) quarantine window
 TARGET_BASE=".agents/skills"
 
-# Per-directory stamp file in OS temp dir so separate repos have independent cooldowns
 DIR_HASH=$(printf '%s' "$(pwd)" | cksum | awk '{print $1}')
 STAMP_FILE="${TMPDIR:-/tmp}/prometheus-${DIR_HASH}.stamp"
 
@@ -37,7 +36,7 @@ COMMANDS:
   install                       Install exact versions from ./prometheus.lock (or manifest if unlocked)
   update                        Check upstream for newer vetted versions and update ./prometheus.lock
   sync                          Sync skills if cooldown has expired (default when run with no args)
-  add <repo[@skill][#ref]>      Add a GitHub skill to ./prometheus.manifest and install it
+  add <repo[@skill][@ref]>      Add a GitHub skill to ./prometheus.manifest and install it
   remove <repo[@skill]>         Remove a skill from ./prometheus.manifest and ./prometheus.lock
   list                          List tracked skills and their locked versions/commits
   init                          Create a starter ./prometheus.manifest in the current repo
@@ -58,13 +57,13 @@ ENVIRONMENT VARIABLES:
 MANIFEST FORMAT (./prometheus.manifest):
   owner/repo                    Installs all skills in a repo (root SKILL.md or skills/*)
   owner/repo@skill-name         Installs a specific skill folder from a multi-skill repo
-  owner/repo@skill-name#v1.2.0  Pin to a specific release tag or commit SHA
+  owner/repo@skill-name@v4.13.0 Pin to a specific release tag or commit SHA (also supports #v4.13.0)
   owner/repo:branch@skill-name  Track a specific branch (default: main)
 
 EXAMPLES:
   prom install
   prom update
-  prom add DietrichGebert/ponytail@ponytail
+  prom add DietrichGebert/ponytail@ponytail@v4.13.0
   prom add JuliusBrussee/caveman@caveman
   prom --quiet
 EOF
@@ -78,7 +77,7 @@ ensure_manifest() {
 #
 # Formats:
 #   owner/repo@skill-name
-#   owner/repo@skill-name#v1.0.0
+#   owner/repo@skill-name@v1.0.0
 #   owner/repo
 #
 # Examples:
@@ -180,7 +179,7 @@ ensure_manifest
 # Lockfile helpers: format is `entry|version|sha`
 get_lock_field() {
   entry="$1"
-  field_num="$2" # 2=version, 3=sha
+  field_num="$2"
   [ -f "$LOCK_FILE" ] || return 1
   awk -F'|' -v k="$entry" -v f="$field_num" '$1 == k { print $f; exit }' "$LOCK_FILE"
 }
@@ -239,7 +238,7 @@ if [ "$ACTION" = "list" ]; then
   exit 0
 fi
 
-# Check sync cooldown timer (bypassed by `prom install`, `prom update`, `prom add`, or `--force`)
+# Check sync cooldown timer
 NOW=$(date +%s)
 if [ "$FORCE" -eq 0 ] && [ -f "$STAMP_FILE" ]; then
   LAST_RUN=$(cat "$STAMP_FILE" 2>/dev/null || echo 0)
@@ -260,7 +259,6 @@ github_api_get() {
   fi
 }
 
-# Convert ISO-8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) to Unix epoch across GNU and BSD date
 iso_to_epoch() {
   iso="$1"
   if date -u -d "$iso" +%s >/dev/null 2>&1; then
@@ -274,7 +272,7 @@ iso_to_epoch() {
   return 1
 }
 
-# Check if a specific commit SHA passes the 12-hour quarantine
+# Resolves any tag, branch, or commit ref to its underlying commit SHA and checks 12h age
 check_commit_age() {
   repo="$1"
   ref="$2"
@@ -298,14 +296,13 @@ check_commit_age() {
   return 2
 }
 
-# Resolve newest safe version tag (if tagged) or newest safe commit SHA on <branch>
-# Outputs: "<version_label>|<full_sha>"
+# Resolve newest safe version tag or commit SHA -> "<version_label>|<full_sha>"
 resolve_target() {
   repo="$1"
   branch="$2"
   pin_ref="$3"
 
-  # 1. Explicit pin (#v1.2.0 or #<sha>)
+  # 1. Explicit pin (@v4.13.0, #v4.13.0, or commit SHA)
   if [ -n "$pin_ref" ]; then
     rc=0
     sha=$(check_commit_age "$repo" "$pin_ref") || rc=$?
@@ -314,31 +311,23 @@ resolve_target() {
     return 0
   fi
 
-  # 2. Check GitHub tags/releases first so versioned skills (like ponytail) resolve by tag
+  # 2. Check GitHub tags first (resolving each tag name via /commits/<tag> to handle annotated tags)
   tags_json=$(github_api_get "https://api.github.com/repos/${repo}/tags?per_page=10")
   if [ -n "$tags_json" ]; then
-    tag_pairs=$(printf '%s\n' "$tags_json" | awk '
-      /"name":/ { gsub(/[",]/, "", $2); tname=$2 }
-      /"sha":/ && tname != "" {
-        gsub(/[",]/, "", $2)
-        if (length($2) == 40) { print tname " " $2; tname="" }
-      }
+    tag_names=$(printf '%s\n' "$tags_json" | awk '
+      /"name":/ { gsub(/[",]/, "", $2); print $2 }
     ')
-    if [ -n "$tag_pairs" ]; then
-      while IFS=' ' read -r tname tsha; do
+    if [ -n "$tag_names" ]; then
+      while IFS= read -r tname; do
         [ -z "$tname" ] && continue
-        if [ "$ALLOW_FRESH" -eq 1 ]; then
-          printf '%s|%s\n' "$tname" "$tsha"
-          return 0
-        fi
         rc=0
-        ok_sha=$(check_commit_age "$repo" "$tsha") || rc=$?
+        ok_sha=$(check_commit_age "$repo" "$tname") || rc=$?
         if [ "$rc" -eq 0 ] && [ -n "$ok_sha" ]; then
           printf '%s|%s\n' "$tname" "$ok_sha"
           return 0
         fi
       done << EOF
-$tag_pairs
+$tag_names
 EOF
     fi
   fi
@@ -379,7 +368,6 @@ EOF
   return 2
 }
 
-# Read `version:` from SKILL.md YAML frontmatter if present
 extract_skill_version() {
   skill_md="$1"
   [ -f "$skill_md" ] || return 0
@@ -395,7 +383,6 @@ extract_skill_version() {
   ' "$skill_md"
 }
 
-# Check if the expected local skill folder(s) already exist on disk
 is_installed_locally() {
   skill_part="$1"
   repo_part="$2"
@@ -410,14 +397,22 @@ is_installed_locally() {
 sync_github_entry() {
   raw_entry="$1"
 
-  # Parse optional #pin_ref (e.g. owner/repo@skill#v1.2.0)
+  # Support both `owner/repo@skill@v4.13.0` and `owner/repo@skill#v4.13.0`
   entry_no_pin="${raw_entry%%#*}"
   pin_ref=""
   [ "$entry_no_pin" != "$raw_entry" ] && pin_ref="${raw_entry#*#}"
 
   repo_part="${entry_no_pin%%@*}"
-  skill_part=""
-  [ "$repo_part" != "$entry_no_pin" ] && skill_part="${entry_no_pin#*@}"
+  rest=""
+  [ "$repo_part" != "$entry_no_pin" ] && rest="${entry_no_pin#*@}"
+
+  skill_part="$rest"
+  case "$rest" in
+    *@*)
+      skill_part="${rest%%@*}"
+      [ -z "$pin_ref" ] && pin_ref="${rest#*@}"
+      ;;
+  esac
 
   branch="main"
   explicit_branch=0
@@ -435,7 +430,6 @@ sync_github_entry() {
   resolved_ver=""
   safe_sha=""
 
-  # On `prom install`, honor existing prometheus.lock entry if present
   if [ "$ACTION" = "install" ] && [ -n "$locked_sha" ]; then
     resolved_ver="${locked_ver:-locked}"
     safe_sha="$locked_sha"
@@ -463,7 +457,6 @@ sync_github_entry() {
 
   short_sha=$(printf '%.7s' "$safe_sha")
 
-  # Skip download if SHA matches prometheus.lock and files are already present on disk
   if [ "$safe_sha" = "$locked_sha" ] && is_installed_locally "$skill_part" "$repo_part"; then
     disp_ver="${locked_ver:-$resolved_ver}"
     [ "$disp_ver" = "commit" ] && disp_ver="$short_sha" || disp_ver="$disp_ver ($short_sha)"
@@ -537,7 +530,6 @@ sync_github_entry() {
   rm -rf "$tmp_dir"
 }
 
-# Symlink .claude/skills, .cursor/skills, and .github/skills to .agents/skills
 link_harnesses() {
   [ -d "$TARGET_BASE" ] || return 0
 
@@ -570,7 +562,8 @@ link_harnesses() {
 
 HAS_ENTRIES=0
 while IFS= read -r line || [ -n "$line" ]; do
-  clean=$(printf '%s' "$line" | sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//')
+  # Note: only strip # comments if preceded by whitespace or at start of line so #v4.13.0 pins survive
+  clean=$(printf '%s' "$line" | sed 's/^[[:space:]]*#.*//; s/[[:space:]]\+#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//')
   [ -z "$clean" ] && continue
   HAS_ENTRIES=1
   sync_github_entry "$clean"
