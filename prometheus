@@ -183,7 +183,7 @@ done
 # Self-update from GitHub
 if [ "$ACTION" = "self-update" ]; then
   SELF_PATH=$(command -v prometheus || command -v prom)
-  REPO_RAW="${PROMETHEUS_REPO_RAW:-https://raw.githubusercontent.com/The-Code-Monkey/prometheus/main/prometheus}"
+  REPO_RAW="${PROMETHEUS_REPO_RAW:-https://raw.githubusercontent.com/The-Code-Monkey/prometheus/main/prometheus?$(date +%s)}"
   log "Updating prometheus from $REPO_RAW..."
   curl -fsSL "$REPO_RAW" -o "${SELF_PATH}.tmp"
   chmod +x "${SELF_PATH}.tmp"
