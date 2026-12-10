@@ -7,7 +7,7 @@ set -euo pipefail
 REPO_OWNER="${PROMETHEUS_REPO_OWNER:-The-Code-Monkey}"
 REPO_NAME="${PROMETHEUS_REPO_NAME:-prometheus}"
 REPO_BRANCH="${PROMETHEUS_REPO_BRANCH:-main}"
-REPO_RAW="https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${REPO_BRANCH}/prometheus"
+REPO_RAW="https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${REPO_BRANCH}/prometheus?$(date +%s)"
 
 INSTALL_DIR="${PROMETHEUS_INSTALL_DIR:-$HOME/.local/bin}"
 BIN_PATH="$INSTALL_DIR/prometheus"
