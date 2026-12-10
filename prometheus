@@ -1,0 +1,402 @@
+#!/usr/bin/env sh
+# prometheus (prom) — Zero-dependency, harness-agnostic agent skill manager & updater
+# Installs skills to .agents/skills, enforces a 12-hour commit quarantine, and symlinks
+# .claude/skills, .cursor/skills, and .github/skills to them.
+
+set -eu
+
+MANIFEST_FILE="./prometheus.manifest"
+TTL_SECONDS="${PROMETHEUS_TTL:-3600}"
+MIN_AGE_SECONDS="${PROMETHEUS_MIN_AGE:-43200}" # 12 hours (43200s) quarantine window
+TARGET_BASE=".agents/skills"
+
+# Per-directory stamp file in OS temp dir so separate repos have independent cooldowns
+DIR_HASH=$(printf '%s' "$(pwd)" | cksum | awk '{print $1}')
+STAMP_FILE="${TMPDIR:-/tmp}/prometheus-${DIR_HASH}.stamp"
+
+FORCE=0
+QUIET=0
+ALLOW_FRESH=0
+ACTION="sync"
+TARGET_SKILL=""
+
+log() {
+  [ "$QUIET" -eq 0 ] && printf '%s\n' "$1"
+}
+
+print_help() {
+  cat << 'EOF'
+prometheus (prom) — Bring upstream agent skills (techne) into any repository
+
+USAGE:
+  prom [command] [options]
+  prometheus [command] [options]
+
+COMMANDS:
+  install                       Install/sync all skills from ./prometheus.manifest (ignores cooldown)
+  sync                          Sync skills if cooldown has expired (default when run with no args)
+  add <repo[@skill]>            Add a GitHub skill to ./prometheus.manifest and install it
+  remove <repo[@skill]>         Remove a skill from ./prometheus.manifest
+  list                          List all tracked skills in ./prometheus.manifest
+  init                          Create a starter ./prometheus.manifest in the current repo
+  self-update                   Update the prometheus/prom CLI itself from GitHub
+
+OPTIONS:
+  -h, --help                    Show this help message and exit
+  --global                      Install to ~/.agents/skills instead of repo-local ./.agents/skills
+  --force                       Bypass sync cooldown timer and force immediate check
+  --allow-fresh                 Bypass the 12-hour commit quarantine window
+  --quiet                       Suppress output (ideal for automated agent hooks)
+
+ENVIRONMENT VARIABLES:
+  PROMETHEUS_TTL                Cooldown in seconds between automatic sync checks (default: 3600)
+  PROMETHEUS_MIN_AGE            Minimum commit age in seconds before installing (default: 43200 / 12h)
+  GITHUB_TOKEN                  Optional token to raise GitHub API rate limits (60 -> 5000 req/hr)
+
+MANIFEST FORMAT (./prometheus.manifest):
+  owner/repo                    Installs all skills in a repo (root SKILL.md or skills/*)
+  owner/repo@skill-name         Installs a specific skill folder from a multi-skill repo
+  owner/repo:branch@skill-name  Pin to a specific branch (default: main)
+
+EXAMPLES:
+  prom install
+  prom add anthropics/skills@frontend-design
+  prom add vercel-labs/agent-skills@web-design-guidelines
+  prom --quiet
+EOF
+}
+
+ensure_manifest() {
+  if [ ! -f "$MANIFEST_FILE" ]; then
+    cat << 'EOF' > "$MANIFEST_FILE"
+# prometheus.manifest
+# List one GitHub skill source per line. Lines starting with # are ignored.
+#
+# Formats:
+#   owner/repo@skill-name
+#   owner/repo
+#
+# Examples:
+# anthropics/skills@frontend-design
+# vercel-labs/agent-skills@web-design-guidelines
+EOF
+    log "Created new manifest at $(pwd)/prometheus.manifest"
+  fi
+}
+
+# Parse subcommands and flags
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help|help)
+      print_help
+      exit 0
+      ;;
+    install)
+      ACTION="install"
+      FORCE=1
+      shift
+      ;;
+    sync)
+      ACTION="sync"
+      shift
+      ;;
+    add|--add)
+      [ -z "${2:-}" ] && { printf 'Error: add requires a skill identifier (e.g. owner/repo@skill)\n' >&2; exit 1; }
+      ACTION="add"
+      TARGET_SKILL="$2"
+      FORCE=1
+      shift 2
+      ;;
+    remove|--remove)
+      [ -z "${2:-}" ] && { printf 'Error: remove requires a skill identifier\n' >&2; exit 1; }
+      ACTION="remove"
+      TARGET_SKILL="$2"
+      shift 2
+      ;;
+    list|--list)
+      ACTION="list"
+      shift
+      ;;
+    init|--init)
+      ACTION="init"
+      shift
+      ;;
+    self-update|--self-update)
+      ACTION="self-update"
+      shift
+      ;;
+    --global)
+      TARGET_BASE="$HOME/.agents/skills"
+      shift
+      ;;
+    --force)
+      FORCE=1
+      shift
+      ;;
+    --allow-fresh)
+      ALLOW_FRESH=1
+      shift
+      ;;
+    --quiet)
+      QUIET=1
+      shift
+      ;;
+    *)
+      printf 'Unknown command or option: %s\nRun "prom --help" for usage.\n' "$1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+# Self-update from GitHub
+if [ "$ACTION" = "self-update" ]; then
+  SELF_PATH=$(command -v prometheus || command -v prom)
+  REPO_RAW="${PROMETHEUS_REPO_RAW:-https://raw.githubusercontent.com/YOUR_USERNAME/prometheus/main/prometheus}"
+  log "Updating prometheus from $REPO_RAW..."
+  curl -fsSL "$REPO_RAW" -o "${SELF_PATH}.tmp"
+  chmod +x "${SELF_PATH}.tmp"
+  mv "${SELF_PATH}.tmp" "$SELF_PATH"
+  log "prometheus (prom) updated successfully."
+  exit 0
+fi
+
+if [ "$ACTION" = "init" ]; then
+  ensure_manifest
+  exit 0
+fi
+
+ensure_manifest
+
+if [ "$ACTION" = "add" ]; then
+  if ! grep -Fxq "$TARGET_SKILL" "$MANIFEST_FILE"; then
+    printf '%s\n' "$TARGET_SKILL" >> "$MANIFEST_FILE"
+    log "Added '$TARGET_SKILL' to ./prometheus.manifest"
+  else
+    log "'$TARGET_SKILL' is already in ./prometheus.manifest"
+  fi
+fi
+
+if [ "$ACTION" = "remove" ]; then
+  grep -Fxv "$TARGET_SKILL" "$MANIFEST_FILE" > "${MANIFEST_FILE}.tmp" || true
+  mv "${MANIFEST_FILE}.tmp" "$MANIFEST_FILE"
+  log "Removed '$TARGET_SKILL' from ./prometheus.manifest"
+  exit 0
+fi
+
+if [ "$ACTION" = "list" ]; then
+  grep -v '^[[:space:]]*#' "$MANIFEST_FILE" | grep -v '^[[:space:]]*$' || true
+  exit 0
+fi
+
+# Check sync cooldown timer (bypassed by `prom install`, `prom add`, or `--force`)
+NOW=$(date +%s)
+if [ "$FORCE" -eq 0 ] && [ -f "$STAMP_FILE" ]; then
+  LAST_RUN=$(cat "$STAMP_FILE" 2>/dev/null || echo 0)
+  ELAPSED=$((NOW - LAST_RUN))
+  if [ "$ELAPSED" -lt "$TTL_SECONDS" ]; then
+    log "Skills checked ${ELAPSED}s ago (skipping; run 'prom install' or 'prom --force' to override)."
+    exit 0
+  fi
+fi
+
+# Convert ISO-8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) to Unix epoch across GNU and BSD date
+iso_to_epoch() {
+  iso="$1"
+  # GNU date (Linux / Git Bash)
+  if date -u -d "$iso" +%s >/dev/null 2>&1; then
+    date -u -d "$iso" +%s
+    return 0
+  fi
+  # BSD date (macOS)
+  if date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$iso" +%s >/dev/null 2>&1; then
+    date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$iso" +%s
+    return 0
+  fi
+  return 1
+}
+
+# Resolve the newest commit SHA on <repo> <branch> that satisfies the 12-hour quarantine
+resolve_safe_commit() {
+  repo="$1"
+  branch="$2"
+  api_url="https://api.github.com/repos/${repo}/commits?sha=${branch}&per_page=15"
+
+  token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+  if [ -n "$token" ]; then
+    json=$(curl -fsSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $token" "$api_url" 2>/dev/null || true)
+  else
+    json=$(curl -fsSL -H "Accept: application/vnd.github+json" "$api_url" 2>/dev/null || true)
+  fi
+
+  [ -z "$json" ] && return 1
+
+  # Extract top-level commit SHA and committer ISO timestamp pairs using awk (no jq/python needed)
+  pairs=$(printf '%s\n' "$json" | awk '
+    /"sha":/ && !in_obj {
+      gsub(/[",]/, "", $2)
+      if (length($2) == 40) { sha=$2; in_obj=1 }
+    }
+    in_obj && /"date":/ {
+      gsub(/[",]/, "", $2)
+      print sha " " $2
+      in_obj=0
+    }
+  ')
+
+  [ -z "$pairs" ] && return 1
+
+  while IFS=' ' read -r sha cdate; do
+    [ -z "$sha" ] && continue
+    [ -z "$cdate" ] && continue
+
+    if [ "$ALLOW_FRESH" -eq 1 ]; then
+      printf '%s\n' "$sha"
+      return 0
+    fi
+
+    cepoch=$(iso_to_epoch "$cdate" || echo 0)
+    if [ "$cepoch" -gt 0 ]; then
+      age=$((NOW - cepoch))
+      if [ "$age" -ge "$MIN_AGE_SECONDS" ]; then
+        printf '%s\n' "$sha"
+        return 0
+      fi
+    fi
+  done << EOF
+$pairs
+EOF
+
+  return 2
+}
+
+# Fetch a skill directly from GitHub tarball at a vetted commit SHA
+sync_github_entry() {
+  entry="$1"
+  repo_part="${entry%%@*}"
+  skill_part=""
+  [ "$repo_part" != "$entry" ] && skill_part="${entry#*@}"
+
+  branch="main"
+  explicit_branch=0
+  case "$repo_part" in
+    *:*)
+      branch="${repo_part#*:}"
+      repo_part="${repo_part%%:*}"
+      explicit_branch=1
+      ;;
+  esac
+
+  safe_sha=""
+  rc=0
+  safe_sha=$(resolve_safe_commit "$repo_part" "$branch") || rc=$?
+
+  if [ "$rc" -ne 0 ] && [ "$explicit_branch" -eq 0 ] && [ "$branch" = "main" ]; then
+    branch="master"
+    rc=0
+    safe_sha=$(resolve_safe_commit "$repo_part" "$branch") || rc=$?
+  fi
+
+  if [ "$rc" -eq 2 ]; then
+    log "Security block: All recent commits in '$repo_part' are newer than $((MIN_AGE_SECONDS / 3600))h. Skipping (use --allow-fresh to override)."
+    return 1
+  elif [ "$rc" -ne 0 ] || [ -z "$safe_sha" ]; then
+    log "Warning: Could not resolve commits for $repo_part ($branch)"
+    return 1
+  fi
+
+  short_sha=$(printf '%.7s' "$safe_sha")
+  tmp_dir=$(mktemp -d)
+  tar_url="https://codeload.github.com/${repo_part}/tar.gz/${safe_sha}"
+
+  if ! curl -fsSL "$tar_url" | tar -xz -C "$tmp_dir" --strip-components=1 2>/dev/null; then
+    rm -rf "$tmp_dir"
+    log "Warning: Could not download archive for $repo_part @ $short_sha"
+    return 1
+  fi
+
+  mkdir -p "$TARGET_BASE"
+
+  if [ -n "$skill_part" ]; then
+    src_dir=""
+    for candidate in "$tmp_dir/skills/$skill_part" "$tmp_dir/.claude/skills/$skill_part" "$tmp_dir/$skill_part"; do
+      if [ -f "$candidate/SKILL.md" ]; then
+        src_dir="$candidate"
+        break
+      fi
+    done
+
+    if [ -n "$src_dir" ]; then
+      rm -rf "${TARGET_BASE:?}/$skill_part"
+      cp -R "$src_dir" "$TARGET_BASE/$skill_part"
+      log " -> Installed $skill_part @ $short_sha -> $TARGET_BASE/$skill_part"
+    else
+      log "Warning: Skill '$skill_part' (with SKILL.md) not found in $repo_part"
+    fi
+  else
+    if [ -f "$tmp_dir/SKILL.md" ]; then
+      repo_name=$(basename "$repo_part")
+      rm -rf "${TARGET_BASE:?}/$repo_name"
+      cp -R "$tmp_dir" "$TARGET_BASE/$repo_name"
+      log " -> Installed $repo_name @ $short_sha -> $TARGET_BASE/$repo_name"
+    elif [ -d "$tmp_dir/skills" ]; then
+      for d in "$tmp_dir/skills"/*; do
+        if [ -f "$d/SKILL.md" ]; then
+          sname=$(basename "$d")
+          rm -rf "${TARGET_BASE:?}/$sname"
+          cp -R "$d" "$TARGET_BASE/$sname"
+          log " -> Installed $sname @ $short_sha -> $TARGET_BASE/$sname"
+        fi
+      done
+    fi
+  fi
+
+  rm -rf "$tmp_dir"
+}
+
+# Symlink .claude/skills, .cursor/skills, and .github/skills to .agents/skills
+link_harnesses() {
+  [ -d "$TARGET_BASE" ] || return 0
+
+  if [ "$TARGET_BASE" = "$HOME/.agents/skills" ]; then
+    harness_roots="$HOME/.claude $HOME/.cursor $HOME/.github"
+  else
+    harness_roots=".claude .cursor .github"
+  fi
+
+  for root in $harness_roots; do
+    skills_dir="$root/skills"
+    mkdir -p "$skills_dir"
+
+    for skill_dir in "$TARGET_BASE"/*; do
+      [ -d "$skill_dir" ] || continue
+      sname=$(basename "$skill_dir")
+      link_path="$skills_dir/$sname"
+
+      rm -rf "$link_path"
+
+      if ln -s "../../.agents/skills/$sname" "$link_path" 2>/dev/null; then
+        log "    Linked $link_path -> ../../.agents/skills/$sname"
+      else
+        cp -R "$skill_dir" "$link_path"
+        log "    Copied $link_path (symlinks restricted on this OS)"
+      fi
+    done
+  done
+}
+
+HAS_ENTRIES=0
+while IFS= read -r line || [ -n "$line" ]; do
+  clean=$(printf '%s' "$line" | sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//')
+  [ -z "$clean" ] && continue
+  HAS_ENTRIES=1
+  sync_github_entry "$clean"
+done < "$MANIFEST_FILE"
+
+if [ "$HAS_ENTRIES" -eq 0 ]; then
+  log "No skills listed in ./prometheus.manifest. Run 'prom add owner/repo@skill' to add one."
+  exit 0
+fi
+
+link_harnesses
+printf '%s\n' "$NOW" > "$STAMP_FILE"
+log "Done! Skills installed to $TARGET_BASE and symlinked to .claude, .cursor, and .github."
