@@ -1,7 +1,7 @@
 # install.ps1 — Native Windows PowerShell one-line installer for prometheus (prom)
 $ErrorActionPreference = "Stop"
 
-$RepoOwner = if ($env:PROMETHEUS_REPO_OWNER) { $env:PROMETHEUS_REPO_OWNER } else { "YOUR_USERNAME" }
+$RepoOwner = if ($env:PROMETHEUS_REPO_OWNER) { $env:PROMETHEUS_REPO_OWNER } else { "The-Code-Monkey" }
 $RepoName = if ($env:PROMETHEUS_REPO_NAME) { $env:PROMETHEUS_REPO_NAME } else { "prometheus" }
 $RepoBranch = if ($env:PROMETHEUS_REPO_BRANCH) { $env:PROMETHEUS_REPO_BRANCH } else { "main" }
 $RepoRaw = "https://raw.githubusercontent.com/$RepoOwner/$RepoName/$RepoBranch/prometheus"
